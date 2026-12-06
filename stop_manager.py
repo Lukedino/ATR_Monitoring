@@ -381,7 +381,7 @@ def advance_stage(symbol: str) -> int:
 #     · 이력 없음 / category 키 없는 옛 기록           → 보냄 (첫 트리거)
 #     · 새 시장 날짜                                    → 보냄 (같은 상황이 이어지면 시장별 그날 첫 실행에 1회 재알림)
 #     · Stop 0.5% 이상 변동                             → 보냄
-#     · 하락 계열(하락·근접·하락·근접)에서 마지막 발송 종가보다 5% 넘게 더 빠짐 → 보냄 (한 방향)
+#     · 하락 계열(하락·근접·하락·근접)이고 그날 하락 계열로 보낸 최저 종가(downside_close)보다 5% 넘게 더 빠짐 → 보냄 (한 방향)
 #     · 직전 발송이 손절선 이탈·점검이었는데 상황이 바뀜 → 보냄 (이탈 해소를 기록해야 재이탈이 다시 나간다)
 #     · 다른 상황으로 바뀜(격상·완화 모두)              → 그날 처음 그 상황이면 보냄, 이미 보낸 상황으로 되돌아온 것은 생략
 #       (사용자 결정 2026-12-06: 같은 날 같은 격상은 1번만 — 오르내림으로 반복되지 않게)
@@ -522,10 +522,14 @@ def should_send_trigger_alert(
     if _stop_moved(entry, new_stop):
         return True
     previous = entry["category"]
-    prev_close = entry.get("close", 0.0)
-    if (category in _DOWNSIDE and previous in _DOWNSIDE and prev_close > 0
-            and new_close <= prev_close * DEEPER_DROP_RATIO):
-        return True                          # 같은 하락 계열이어도 5% 넘게 더 빠지면 다시
+    if category in _DOWNSIDE:
+        # 그날 하락 계열로 보낸 가장 낮은 종가 기준 — 사이에 상승·거래량 알림이 끼어도 유지된다.
+        # 키가 없는 기록은 직전 발송이 하락 계열일 때만 그 종가를 쓴다.
+        ref = entry.get("downside_close")
+        if ref is None and previous in _DOWNSIDE:
+            ref = entry.get("close")
+        if ref is not None and ref > 0 and new_close <= ref * DEEPER_DROP_RATIO:
+            return True                      # 하락 계열은 5% 넘게 더 빠지면 다시
     if category == previous:
         _last_skip_reason = f"{category} — 같은 상황 반복"
         return False
@@ -607,6 +611,13 @@ def mark_trigger_sent(
         sent_today = [c for c in previous.get("categories_today", []) if isinstance(c, str)]
     if category not in sent_today:
         sent_today.append(category)
+    downside_close = None
+    if previous.get("date") == today and previous.get("date_basis") == _ALERT_DATE_BASIS:
+        downside_close = previous.get("downside_close")
+        if downside_close is None and previous.get("category") in _DOWNSIDE:
+            downside_close = previous.get("close")
+    if category in _DOWNSIDE:
+        downside_close = close if downside_close is None else min(downside_close, close)
     log[symbol] = {
         "date":     today,
         "date_basis": _ALERT_DATE_BASIS,
@@ -617,6 +628,8 @@ def mark_trigger_sent(
         "category": category,
         "categories_today": sent_today,
     }
+    if downside_close is not None:
+        log[symbol]["downside_close"] = downside_close
     _save_alert_log(log)
     logger.debug("트리거 알림 기록: %s  %s", symbol, triggers)
 

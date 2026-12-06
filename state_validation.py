@@ -135,6 +135,8 @@ def validate_state(data: dict) -> dict:
             _text(record["category"])
         if "categories_today" in record:
             validate_string_list(record["categories_today"])
+        if "downside_close" in record:
+            validate_number(record["downside_close"])
     for day, names in data.get("done_windows", {}).items():
         _day(day)
         validate_string_list(names)

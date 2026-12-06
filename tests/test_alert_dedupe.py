@@ -73,6 +73,28 @@ def test_same_escalation_is_sent_once_a_day_but_a_new_one_immediately(state):
     assert send_if_needed(UP, 104.0, None, LATER) is True            # 그날 첫 '상승'
     assert send_if_needed(DOWN, 98.0, None, LATER) is False          # 이미 보낸 '하락' 으로 다시 격상 → 생략
     assert send_if_needed(DOWN_NEAR, 97.0, 95.0, LATEST) is True     # 그날 처음인 격상 → 즉시
+    assert send_if_needed(DOWN, 93.0, None, LATEST) is False         # 그날 하락 계열 최저 97 대비 4%
+    assert send_if_needed(DOWN, 92.0, None, LATEST) is True          # 97 대비 5% 넘게 → 보냄
+
+
+VOL = ["VOLUME x3.1 (평균 대비 310%)"]
+
+
+@pytest.mark.parametrize("symbol,stop", [("TEST1", None), ("TEST1", 50.0), ("TEST3-USD", None)])
+def test_deeper_drop_counts_from_the_days_lowest_downside_send_across_other_alerts(state, symbol, stop):
+    # 재리뷰 [중요3]: 하락 발송 뒤 거래량 알림이 끼어도 하락 심화는 다시 나가야 한다.
+    def send(triggers, close, when):
+        if sm.should_send_trigger_alert(symbol, triggers, close, stop, now_utc=when):
+            sm.mark_trigger_sent(symbol, triggers, close, stop, now_utc=when)
+            return True
+        return False
+    assert send(DOWN, 94.0, OPEN) is True
+    assert send(VOL, 95.2, OPEN) is True             # 그날 첫 거래량 급증
+    assert send(DOWN, 94.0, LATER) is False          # 이미 보낸 하락, 더 빠지지 않음
+    assert send(DOWN, 80.0, LATER) is True           # 94 대비 5% 넘게 → 보냄
+    assert send(VOL, 81.0, LATER) is False
+    assert send(DOWN, 78.0, LATEST) is False         # 새 기준 80 대비 2.5%
+    assert send(DOWN, 60.0, LATEST) is True
 
 
 # ── 하락이 깊어지면 같은 상황이어도 다시 (한 방향) ──────────────────────────────
@@ -173,12 +195,23 @@ def test_entry_with_category_but_without_today_list_still_works(state):
     assert send_if_needed(UP, 95.0, None, LATER) is True
 
 
+def test_old_entry_without_downside_key_falls_back_to_its_close_only_when_downside(state):
+    entry = {"date": "2026-12-07", "date_basis": "market-v1", "sent_at": "2026-12-07T14:10+00:00",
+             "triggers": DOWN, "close": 94.0, "stop": None, "category": "down", "categories_today": ["down"]}
+    state.write_text(json.dumps({"positions": {}, "alert_log": {SYM: entry}}), encoding="utf-8")
+    assert send_if_needed(DOWN, 92.0, None, OPEN) is False
+    assert send_if_needed(DOWN, 89.0, None, LATER) is True
+    assert json.loads(state.read_text(encoding="utf-8"))["alert_log"][SYM]["downside_close"] == 89.0
+
+
 def test_state_validation_accepts_new_keys_and_rejects_broken_ones(state):
     from state_validation import StateValidationError, validate_state
     send_if_needed(DOWN, 90.0, 80.0, OPEN)
     data = json.loads(state.read_text(encoding="utf-8"))
     validate_state(data)
-    for broken in ({"category": ""}, {"categories_today": "down"}, {"categories_today": [1]}):
+    assert "downside_close" in data["alert_log"][SYM]
+    for broken in ({"category": ""}, {"categories_today": "down"}, {"categories_today": [1]},
+                   {"downside_close": "x"}):
         bad = json.loads(json.dumps(data))
         bad["alert_log"][SYM].update(broken)
         with pytest.raises(StateValidationError):
