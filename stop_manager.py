@@ -18,6 +18,7 @@ ATR Trailing Stop 영속성 관리 모듈
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, asdict, field
 from datetime import datetime
 from pathlib import Path
@@ -372,9 +373,94 @@ def advance_stage(symbol: str) -> int:
 # ※ 시간 기반 쿨다운(120분) 제거 — 동일 가격/조건이면 시장 마감 후 재발송 안 함
 #   KR/US 장 마감 후에는 가격 변동 없으므로 조건 2~4가 충족되지 않아 자연 억제됨
 #   시장 활성 여부 게이트는 monitor.py 의 _is_market_active_for_triggers() 가 담당
+#
+# 상태 변화 기준 중복 억제 (2026-12-06, 기본 켜짐 · ATR_ALERT_DEDUPE=off 로 위 옛 규칙 복귀)
+#   2026-11-22~12-06 실측 하루 ~48건(즉각 대응 사진 726건/15일). 같은 날 같은 상황이 조건 ②·④
+#   (VOLUME 이 붙었다 떨어짐, -5% 문턱 들락날락, 장중 5% 추가 변동)로 실행마다 다시 나갔다.
+#   그래서 '트리거 문자열' 대신 알림 첫 줄의 상황(category — 하락·상승·손절선 근접 …)으로 판단한다:
+#     · 이력 없음 / category 키 없는 옛 기록           → 보냄 (첫 트리거)
+#     · 새 시장 날짜                                    → 보냄 (같은 상황이 이어지면 시장별 그날 첫 실행에 1회 재알림)
+#     · Stop 0.5% 이상 변동                             → 보냄
+#     · 하락 계열(하락·근접·하락·근접)이고 그날 하락 계열로 보낸 최저 종가(downside_close)보다 5% 넘게 더 빠짐 → 보냄 (한 방향)
+#     · 직전 발송이 손절선 이탈·점검이었는데 상황이 바뀜 → 보냄 (이탈 해소를 기록해야 재이탈이 다시 나간다)
+#     · 다른 상황으로 바뀜(격상·완화 모두)              → 그날 처음 그 상황이면 보냄, 이미 보낸 상황으로 되돌아온 것은 생략
+#       (사용자 결정 2026-12-06: 같은 날 같은 격상은 1번만 — 오르내림으로 반복되지 않게)
+#     · 같은 상황 반복                                  → 생략
+#   손절선 이탈·손절선 점검(MISMATCH)은 매도·조치 알림이라 이 억제를 적용하지 않고 옛 규칙 그대로 둔다.
+#   메시지 본문·배치는 바꾸지 않는다 — 보낼지 말지만 정한다.
 # ─────────────────────────────────────────────────────────────
 
 _ALERT_DATE_BASIS = "market-v1"
+
+ALERT_DEDUPE_ENV = "ATR_ALERT_DEDUPE"
+
+# 알림 첫 줄 상황(telegram_bot.fmt_trigger_alert)과 1:1.
+ALERT_CATEGORIES = (
+    "volume",      # 🔍 거래량 급증
+    "up",          # 📈 상승
+    "down",        # 🔻 하락
+    "near",        # 🔴 손절선 근접
+    "down_near",   # 🔴 하락 · 손절선 근접
+    "breach",      # 🛑 손절선 이탈
+    "mismatch",    # 🛠 손절선 점검
+)
+# 매도·조치 알림 — 상태 변화 억제를 적용하지 않는다(옛 규칙 유지).
+_NEVER_DEDUPED = frozenset({"breach", "mismatch"})
+# 같은 상황이어도 더 빠지면 다시 알리는 하락 계열과 그 문턱(마지막 발송 종가 대비).
+_DOWNSIDE = frozenset({"down", "near", "down_near"})
+DEEPER_DROP_RATIO = 0.95
+
+_OFF_VALUES = ("off", "0", "false", "no")
+_ON_VALUES = ("", "on", "1", "true", "yes")
+
+
+def alert_dedupe_enabled(env=None) -> bool:
+    """ATR_ALERT_DEDUPE=off(0·false·no) 이면 옛 규칙. 비었거나 없으면 켜짐."""
+    value = (os.environ if env is None else env).get(ALERT_DEDUPE_ENV, "")
+    return value.strip().lower() not in _OFF_VALUES
+
+
+def describe_alert_dedupe(env=None) -> str:
+    """실행 시작 로그용 한 줄. 알 수 없는 값(끄려던 오타 등)은 경고하고 켜짐으로 본다."""
+    value = (os.environ if env is None else env).get(ALERT_DEDUPE_ENV, "")
+    if value.strip().lower() not in _OFF_VALUES + _ON_VALUES:
+        logger.warning("%s 값을 알 수 없어 켜짐으로 처리 — 끄려면 off", ALERT_DEDUPE_ENV)
+    return "켜짐" if alert_dedupe_enabled(env) else "꺼짐(옛 규칙)"
+
+
+# 마지막 판단의 생략 사유 — 로그용. 종목 정보 없이 상황 이름만 담는다.
+_last_skip_reason = ""
+
+
+def last_skip_reason() -> str:
+    return _last_skip_reason
+
+
+def alert_category(triggers: list[str]) -> str:
+    """telegram_bot.fmt_trigger_alert 가 첫 줄 상황을 고르는 순서와 같게 분류한다.
+    (일치 여부는 tests/test_alert_dedupe.py 가 강제한다.)"""
+    has_stop = any(t.startswith("STOP") for t in triggers)
+    has_down = any(t.startswith("SURGE DOWN") or t.startswith("GAP DOWN") for t in triggers)
+    has_up   = any(t.startswith("SURGE +") or t.startswith("GAP UP") for t in triggers)
+    if any(t.startswith("STOP MISMATCH") for t in triggers):
+        return "mismatch"
+    if any(t.startswith("STOP BREACH") for t in triggers):
+        return "breach"
+    if has_stop and has_down:
+        return "down_near"
+    if has_stop:
+        return "near"
+    if has_down:
+        return "down"
+    if has_up:
+        return "up"
+    return "volume"
+
+
+def _stop_moved(entry: dict, new_stop: float | None) -> bool:
+    prev_stop = entry.get("stop")
+    return (new_stop is not None and prev_stop is not None and prev_stop > 0
+            and abs(new_stop - prev_stop) / prev_stop > 0.005)
 
 
 @state_locked(_state_path)
@@ -421,6 +507,43 @@ def should_send_trigger_alert(
     today = market_date(symbol, now_utc=now).isoformat()
     entry = log.get(symbol)
 
+    global _last_skip_reason
+    legacy = _legacy_should_send(entry, today, new_triggers, new_close, new_stop)
+    category = alert_category(new_triggers)
+    if not alert_dedupe_enabled() or category in _NEVER_DEDUPED:
+        _last_skip_reason = "" if legacy else f"{category} — 옛 규칙 동일 조건"
+        return legacy
+    _last_skip_reason = ""
+    # 이력 없음 · 옛 날짜 기준 · 상황 키가 없는 옛 기록 → 첫 트리거로 보고 보낸다.
+    if entry is None or entry.get("date_basis") != _ALERT_DATE_BASIS or "category" not in entry:
+        return True
+    if entry.get("date") != today:          # 같은 상황이 이어져도 시장 날짜마다 1회 재알림
+        return True
+    if _stop_moved(entry, new_stop):
+        return True
+    previous = entry["category"]
+    if category in _DOWNSIDE:
+        # 그날 하락 계열로 보낸 가장 낮은 종가 기준 — 사이에 상승·거래량 알림이 끼어도 유지된다.
+        # 키가 없는 기록은 직전 발송이 하락 계열일 때만 그 종가를 쓴다.
+        ref = entry.get("downside_close")
+        if ref is None and previous in _DOWNSIDE:
+            ref = entry.get("close")
+        if ref is not None and ref > 0 and new_close <= ref * DEEPER_DROP_RATIO:
+            return True                      # 하락 계열은 5% 넘게 더 빠지면 다시
+    if category == previous:
+        _last_skip_reason = f"{category} — 같은 상황 반복"
+        return False
+    if previous in _NEVER_DEDUPED:
+        return True                          # 이탈·점검 해소는 기록해 둬야 재이탈이 다시 나간다
+    # 격상·완화 모두 그날 처음 그 상황이면 보내고, 이미 보낸 상황으로 되돌아온 것은 생략
+    if category in entry.get("categories_today", []):
+        _last_skip_reason = f"{category} — 그날 이미 보낸 상황"
+        return False
+    return True
+
+
+def _legacy_should_send(entry, today, new_triggers, new_close, new_stop) -> bool:
+    """2026-12-06 이전 규칙(①~④). ATR_ALERT_DEDUPE=off 와 손절선 이탈·점검에 쓴다."""
     # ① 발송 이력 없음
     if entry is None:
         return True
@@ -480,14 +603,33 @@ def mark_trigger_sent(
     """
     now = utc_now(now_utc)
     log = _load_alert_log()
+    today = market_date(symbol, now_utc=now).isoformat()
+    category = alert_category(triggers)
+    previous = log.get(symbol) or {}
+    sent_today: list[str] = []
+    if previous.get("date") == today and previous.get("date_basis") == _ALERT_DATE_BASIS:
+        sent_today = [c for c in previous.get("categories_today", []) if isinstance(c, str)]
+    if category not in sent_today:
+        sent_today.append(category)
+    downside_close = None
+    if previous.get("date") == today and previous.get("date_basis") == _ALERT_DATE_BASIS:
+        downside_close = previous.get("downside_close")
+        if downside_close is None and previous.get("category") in _DOWNSIDE:
+            downside_close = previous.get("close")
+    if category in _DOWNSIDE:
+        downside_close = close if downside_close is None else min(downside_close, close)
     log[symbol] = {
-        "date":     market_date(symbol, now_utc=now).isoformat(),
+        "date":     today,
         "date_basis": _ALERT_DATE_BASIS,
         "sent_at":  now.isoformat(timespec="minutes"),
         "triggers": triggers,
         "close":    close,
         "stop":     stop,
+        "category": category,
+        "categories_today": sent_today,
     }
+    if downside_close is not None:
+        log[symbol]["downside_close"] = downside_close
     _save_alert_log(log)
     logger.debug("트리거 알림 기록: %s  %s", symbol, triggers)
 

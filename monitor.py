@@ -75,6 +75,8 @@ from stop_manager import (
     summary_text as stop_summary_text,
     should_send_trigger_alert,
     mark_trigger_sent,
+    describe_alert_dedupe,
+    last_skip_reason as last_trigger_skip_reason,
     is_window_done,
     mark_window_done,
     record_data_gaps,
@@ -256,6 +258,7 @@ def job_stop_check(symbols: list[str] | None = None) -> None:
     """
     syms = symbols if symbols is not None else ALL_SYMBOLS
     logger.info("Stop 갱신 체크 시작 (%d종목)", len(syms))
+    logger.info("즉각 대응 알림 중복 억제: %s", describe_alert_dedupe())
     ohlcv_map   = fetch_portfolio(syms)
     stop_recs   = load_stops()
     updated_symbols: list[str] = []
@@ -304,7 +307,7 @@ def job_stop_check(symbols: list[str] | None = None) -> None:
                         else:
                             unsent += 1
                     else:
-                        logger.info("트리거 중복 스킵: %s (동일 조건 발송됨)", symbol)
+                        logger.info("트리거 중복 스킵: %s (%s)", symbol, last_trigger_skip_reason() or "동일 조건 발송됨")
 
             # Stop 갱신 (등록된 포지션만)
             if rec is None:
@@ -474,6 +477,7 @@ def job_us_daily_report() -> None:
 def job_trigger_check() -> None:
     """[수시] 즉각 대응 트리거 빠른 체크 (Stop 갱신 없음)."""
     logger.info("트리거 체크 시작")
+    logger.info("즉각 대응 알림 중복 억제: %s", describe_alert_dedupe())
     ohlcv_map = fetch_portfolio(ALL_SYMBOLS)
     stop_recs = load_stops()
     found     = False
@@ -501,7 +505,7 @@ def job_trigger_check() -> None:
                 else:
                     unsent += 1
             else:
-                logger.info("트리거 중복 스킵: %s (동일 조건 발송됨)", symbol)
+                logger.info("트리거 중복 스킵: %s (%s)", symbol, last_trigger_skip_reason() or "동일 조건 발송됨")
         except Exception as exc:
             failed.append(symbol)
             logger.error("종목 처리 실패 — 다음 종목으로 계속: %s (%s)", symbol, type(exc).__name__)
