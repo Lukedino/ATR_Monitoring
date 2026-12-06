@@ -379,10 +379,12 @@ def advance_stage(symbol: str) -> int:
 #   (VOLUME 이 붙었다 떨어짐, -5% 문턱 들락날락, 장중 5% 추가 변동)로 실행마다 다시 나갔다.
 #   그래서 '트리거 문자열' 대신 알림 첫 줄의 상황(category — 하락·상승·손절선 근접 …)으로 판단한다:
 #     · 이력 없음 / category 키 없는 옛 기록           → 보냄 (첫 트리거)
-#     · 새 시장 날짜                                    → 보냄 (같은 상황이 이어지면 하루 1회 재알림)
+#     · 새 시장 날짜                                    → 보냄 (같은 상황이 이어지면 시장별 그날 첫 실행에 1회 재알림)
 #     · Stop 0.5% 이상 변동                             → 보냄
-#     · 더 심한 상황으로 격상                           → 항상 보냄
-#     · 완화·다른 상황으로 바뀜                         → 그날 처음인 상황이면 보냄(회복 알림), 이미 보낸 상황이면 생략(들락날락)
+#     · 하락 계열(하락·근접·하락·근접)에서 마지막 발송 종가보다 5% 넘게 더 빠짐 → 보냄 (한 방향)
+#     · 직전 발송이 손절선 이탈·점검이었는데 상황이 바뀜 → 보냄 (이탈 해소를 기록해야 재이탈이 다시 나간다)
+#     · 다른 상황으로 바뀜(격상·완화 모두)              → 그날 처음 그 상황이면 보냄, 이미 보낸 상황으로 되돌아온 것은 생략
+#       (사용자 결정 2026-12-06: 같은 날 같은 격상은 1번만 — 오르내림으로 반복되지 않게)
 #     · 같은 상황 반복                                  → 생략
 #   손절선 이탈·손절선 점검(MISMATCH)은 매도·조치 알림이라 이 억제를 적용하지 않고 옛 규칙 그대로 둔다.
 #   메시지 본문·배치는 바꾸지 않는다 — 보낼지 말지만 정한다.
@@ -392,24 +394,46 @@ _ALERT_DATE_BASIS = "market-v1"
 
 ALERT_DEDUPE_ENV = "ATR_ALERT_DEDUPE"
 
-# 상황 → 심각도. 숫자가 클수록 심하다. 같은 숫자끼리는 '다른 상황' 으로만 본다.
-ALERT_SEVERITY = {
-    "volume":    1,   # 🔍 거래량 급증
-    "up":        1,   # 📈 상승
-    "down":      2,   # 🔻 하락
-    "near":      3,   # 🔴 손절선 근접
-    "down_near": 4,   # 🔴 하락 · 손절선 근접
-    "breach":    5,   # 🛑 손절선 이탈
-    "mismatch":  5,   # 🛠 손절선 점검
-}
+# 알림 첫 줄 상황(telegram_bot.fmt_trigger_alert)과 1:1.
+ALERT_CATEGORIES = (
+    "volume",      # 🔍 거래량 급증
+    "up",          # 📈 상승
+    "down",        # 🔻 하락
+    "near",        # 🔴 손절선 근접
+    "down_near",   # 🔴 하락 · 손절선 근접
+    "breach",      # 🛑 손절선 이탈
+    "mismatch",    # 🛠 손절선 점검
+)
 # 매도·조치 알림 — 상태 변화 억제를 적용하지 않는다(옛 규칙 유지).
 _NEVER_DEDUPED = frozenset({"breach", "mismatch"})
+# 같은 상황이어도 더 빠지면 다시 알리는 하락 계열과 그 문턱(마지막 발송 종가 대비).
+_DOWNSIDE = frozenset({"down", "near", "down_near"})
+DEEPER_DROP_RATIO = 0.95
+
+_OFF_VALUES = ("off", "0", "false", "no")
+_ON_VALUES = ("", "on", "1", "true", "yes")
 
 
 def alert_dedupe_enabled(env=None) -> bool:
     """ATR_ALERT_DEDUPE=off(0·false·no) 이면 옛 규칙. 비었거나 없으면 켜짐."""
     value = (os.environ if env is None else env).get(ALERT_DEDUPE_ENV, "")
-    return value.strip().lower() not in ("off", "0", "false", "no")
+    return value.strip().lower() not in _OFF_VALUES
+
+
+def describe_alert_dedupe(env=None) -> str:
+    """실행 시작 로그용 한 줄. 알 수 없는 값(끄려던 오타 등)은 경고하고 켜짐으로 본다."""
+    value = (os.environ if env is None else env).get(ALERT_DEDUPE_ENV, "")
+    if value.strip().lower() not in _OFF_VALUES + _ON_VALUES:
+        logger.warning("%s 값을 알 수 없어 켜짐으로 처리 — 끄려면 off", ALERT_DEDUPE_ENV)
+    return "켜짐" if alert_dedupe_enabled(env) else "꺼짐(옛 규칙)"
+
+
+# 마지막 판단의 생략 사유 — 로그용. 종목 정보 없이 상황 이름만 담는다.
+_last_skip_reason = ""
+
+
+def last_skip_reason() -> str:
+    return _last_skip_reason
 
 
 def alert_category(triggers: list[str]) -> str:
@@ -483,12 +507,13 @@ def should_send_trigger_alert(
     today = market_date(symbol, now_utc=now).isoformat()
     entry = log.get(symbol)
 
+    global _last_skip_reason
     legacy = _legacy_should_send(entry, today, new_triggers, new_close, new_stop)
-    if not alert_dedupe_enabled():
-        return legacy
     category = alert_category(new_triggers)
-    if category in _NEVER_DEDUPED:
+    if not alert_dedupe_enabled() or category in _NEVER_DEDUPED:
+        _last_skip_reason = "" if legacy else f"{category} — 옛 규칙 동일 조건"
         return legacy
+    _last_skip_reason = ""
     # 이력 없음 · 옛 날짜 기준 · 상황 키가 없는 옛 기록 → 첫 트리거로 보고 보낸다.
     if entry is None or entry.get("date_basis") != _ALERT_DATE_BASIS or "category" not in entry:
         return True
@@ -497,12 +522,20 @@ def should_send_trigger_alert(
     if _stop_moved(entry, new_stop):
         return True
     previous = entry["category"]
+    prev_close = entry.get("close", 0.0)
+    if (category in _DOWNSIDE and previous in _DOWNSIDE and prev_close > 0
+            and new_close <= prev_close * DEEPER_DROP_RATIO):
+        return True                          # 같은 하락 계열이어도 5% 넘게 더 빠지면 다시
     if category == previous:
+        _last_skip_reason = f"{category} — 같은 상황 반복"
         return False
-    if ALERT_SEVERITY[category] > ALERT_SEVERITY.get(previous, 0):
-        return True                          # 격상은 항상
-    # 완화·다른 상황: 그날 처음이면 보내고, 이미 보낸 상황으로 되돌아온 것(들락날락)은 생략
-    return category not in entry.get("categories_today", [])
+    if previous in _NEVER_DEDUPED:
+        return True                          # 이탈·점검 해소는 기록해 둬야 재이탈이 다시 나간다
+    # 격상·완화 모두 그날 처음 그 상황이면 보내고, 이미 보낸 상황으로 되돌아온 것은 생략
+    if category in entry.get("categories_today", []):
+        _last_skip_reason = f"{category} — 그날 이미 보낸 상황"
+        return False
+    return True
 
 
 def _legacy_should_send(entry, today, new_triggers, new_close, new_stop) -> bool:
