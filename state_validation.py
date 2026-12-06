@@ -131,6 +131,10 @@ def validate_state(data: dict) -> dict:
             validate_number(record["close"])
         if record.get("stop") is not None:
             validate_number(record["stop"])
+        if "category" in record:
+            _text(record["category"])
+        if "categories_today" in record:
+            validate_string_list(record["categories_today"])
     for day, names in data.get("done_windows", {}).items():
         _day(day)
         validate_string_list(names)

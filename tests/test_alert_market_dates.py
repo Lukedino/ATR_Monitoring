@@ -158,7 +158,9 @@ def test_each_function_captures_one_clock_and_passes_it_to_market_date(local_sta
     (TRIGGERS, 100.0, 100.5, False),
     (TRIGGERS, 100.0, 100.51, True),
 ])
-def test_content_and_price_threshold_policies_are_unchanged(local_state, triggers, close, stop, expected):
+def test_content_and_price_threshold_policies_are_unchanged(local_state, monkeypatch, triggers, close, stop, expected):
+    # 옛 규칙은 끄기 스위치(ATR_ALERT_DEDUPE=off)에서 그대로다. 켜짐 규칙은 tests/test_alert_dedupe.py.
+    monkeypatch.setenv("ATR_ALERT_DEDUPE", "off")
     now = utc("2026-01-13T00:10")
     sm.mark_trigger_sent("SYM-US", TRIGGERS, 100.0, 100.0, now_utc=now)
     assert sm.should_send_trigger_alert("SYM-US", triggers, close, stop, now_utc=now) is expected
