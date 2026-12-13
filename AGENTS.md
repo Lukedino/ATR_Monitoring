@@ -94,7 +94,7 @@ python monitor.py --list-pos         # 그 밖의 CLI 옵션은 monitor.py 상�
 - `analysis/validate_atr_multiples.py:31` 의 하드코딩 심볼 목록과 `DEVLOG.md` 가 공개에 적합한지는 소유자 판단 사항이다(리뷰에 심볼을 옮겨 적지 말 것).
 
 **B. 워크플로** — `.github/workflows/atr_monitor.yml`
-- `permissions` 최소화 유지 여부, 액션이 태그(`@v4`·`@v5`) 고정이고 SHA 고정이 아닌 점, `${{ inputs.job }}` 을 `run:` 셸에 직접 보간하는 점(choice 타입이지만 API dispatch 경로 포함해 검토).
+- `permissions` 최소화 유지 여부, 액션 SHA 고정(2026-W50 S3, 갱신은 Dependabot 월 1회) 유지 여부, `${{ inputs.job }}` 을 `run:` 셸에 직접 보간하는 점(choice 타입이지만 API dispatch 경로 포함해 검토).
 - 낡은 주석: 45행 "push 하기 위한 쓰기 권한", 104행의 본문 없는 6단계 제목, `monitor.py:16-29,430-433` docstring 의 옛 스케줄 서술.
 
 **C. 시간대·DST** — `market_hours.py`, `stop_manager.py`, `dispatcher_schedules.py`
