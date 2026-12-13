@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 
@@ -33,6 +34,8 @@ logger = logging.getLogger(__name__)
 # 공개(GHA) 로그에서는 종목별 시세 보완 줄에 가격·비율을 싣지 않는다. 대신 이 실행에서
 # 일어난 보완·보류 건수를 fetch_portfolio 가 끝날 때 한 줄로 남긴다(2026-12-13 보안 점검 M1).
 _quote_tally: Counter = Counter()
+
+_KR_CODE6 = re.compile(r"[0-9A-Z]{6}")
 
 
 def _public_symbol_event(label: str) -> bool:
@@ -165,6 +168,9 @@ def _fetch_naver_kr_price(code6: str) -> float | None:
     -------
     현재가 (float) 또는 None (조회 실패 / 장 마감 후 무거래 상태)
     """
+    # 경로에 그대로 들어가므로 6자리 영숫자 코드만 받는다(2026-W50 보안 점검 낮음).
+    if not isinstance(code6, str) or not _KR_CODE6.fullmatch(code6):
+        return None
     try:
         url = f"https://m.stock.naver.com/api/stock/{code6}/basic"
         headers = {

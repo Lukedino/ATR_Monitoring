@@ -65,6 +65,9 @@ def _cell_blank(value) -> bool:
     return value is None or bool(pd.isna(value))
 
 
+_TICKER_CHARS = re.compile(r"[A-Za-z0-9.\-=^]+")
+
+
 def _cell_text(value, *, identifier=False) -> str:
     if _cell_blank(value):
         return ""
@@ -73,7 +76,9 @@ def _cell_text(value, *, identifier=False) -> str:
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
         raise ValueError("portfolio_cell_invalid")
     text = value.strip()
-    if identifier and (any(char.isspace() for char in text) or '"' in text):
+    # 티커는 영숫자와 . - = ^ 만 받는다. 조회 URL 경로에 들어가므로 '/', '?', '#', '%' 같은
+    # 문자가 같은 호스트의 다른 경로를 부르게 두지 않는다(2026-W50 보안 점검 낮음).
+    if identifier and text and not _TICKER_CHARS.fullmatch(text):
         raise ValueError("portfolio_symbol_invalid")
     return text
 
@@ -352,6 +357,7 @@ def _validated_portfolio(value) -> dict[str, list[str]]:
             raise ValueError("portfolio_group_invalid")
         if any(not isinstance(symbol, str) or not symbol.strip()
                or symbol != symbol.strip() or any(ord(char) < 32 or ord(char) == 127 for char in symbol)
+               or not _TICKER_CHARS.fullmatch(symbol)
                for symbol in symbols):
             raise ValueError("portfolio_symbol_invalid")
         if any(is_ambiguous_numeric_symbol(symbol) for symbol in symbols):
