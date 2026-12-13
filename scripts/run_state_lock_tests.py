@@ -23,7 +23,7 @@ import threading
 
 FILES = (
     "state_lock.py", "state_validation.py", "stop_manager.py", "position_commands.py",
-    "market_dates.py", "symbol_market.py",
+    "market_dates.py", "symbol_market.py", "log_masking.py",
     "scripts/run_offline_tests.py", "scripts/state_lock_worker.py",
 )
 PROBES = Counter({"network": 1, "process": 1, "outside-snapshot-read": 1,
