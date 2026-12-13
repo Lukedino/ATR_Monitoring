@@ -25,6 +25,7 @@ import logging
 import os
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timezone
 
 # Administration must validate arguments before config can load a portfolio.
@@ -77,6 +78,7 @@ from stop_manager import (
     mark_trigger_sent,
     describe_alert_dedupe,
     last_skip_reason as last_trigger_skip_reason,
+    alert_category,
     is_window_done,
     mark_window_done,
     record_data_gaps,
@@ -203,6 +205,51 @@ def _now_utc():
     return utc_now()
 
 
+# ─────────────────────────────────────────────────────────────
+# 공개 로그(GHA)의 트리거 기록 — 종목별 줄에는 숫자·상황을 싣지 않고 실행 단위로 센다
+# (2026-12-13 보안 점검 M1). 트리거 문구에는 변동률과 Stop 값이 들어 있다.
+# ─────────────────────────────────────────────────────────────
+
+@dataclass
+class _TriggerTally:
+    sent: Counter
+    skipped: Counter
+
+
+def _new_trigger_tally() -> _TriggerTally:
+    return _TriggerTally(sent=Counter(), skipped=Counter())
+
+
+def _log_trigger_skip_closed(symbol: str, triggers: list[str]) -> None:
+    if log_masking.public_log_mode():
+        logger.debug("트리거 스킵 (장 마감): %s", symbol)
+    else:
+        logger.debug("트리거 스킵 (장 마감): %s — %s", symbol, triggers)
+
+
+def _log_trigger_sent(tally: _TriggerTally, symbol: str, triggers: list[str]) -> None:
+    if log_masking.public_log_mode():
+        tally.sent[alert_category(triggers)] += 1
+        logger.warning("트리거 감지 알림: %s", symbol)
+    else:
+        logger.warning("트리거 감지 알림: %s — %s", symbol, triggers)
+
+
+def _log_trigger_duplicate(tally: _TriggerTally, symbol: str) -> None:
+    reason = last_trigger_skip_reason() or "동일 조건 발송됨"
+    if log_masking.public_log_mode():
+        tally.skipped[reason] += 1
+    else:
+        logger.info("트리거 중복 스킵: %s (%s)", symbol, reason)
+
+
+def _log_trigger_tally(tally: _TriggerTally) -> None:
+    if tally.sent:
+        logger.info("트리거 알림 전송 집계: %s", log_masking.format_tally(tally.sent))
+    if tally.skipped:
+        logger.info("트리거 중복 스킵 집계: %s", log_masking.format_tally(tally.skipped))
+
+
 def _judge_data_gaps(gap_symbols: list[str], computed: list[str]) -> list[str]:
     """이력 부족 종목 중 실패로 올릴 것을 고른다. 연속 기록은 어느 경우든 갱신한다.
 
@@ -234,9 +281,16 @@ def _judge_data_gaps(gap_symbols: list[str], computed: list[str]) -> list[str]:
         if since.tzinfo is None:
             since = since.replace(tzinfo=timezone.utc)
         hours = (now - since).total_seconds() / 3600
+        public = log_masking.public_log_mode()   # 공개 로그에는 종목별 경과 시간(소수)을 싣지 않는다
         if bulk or count >= DATA_GAP_FAIL_AFTER or hours >= DATA_GAP_MAX_HOURS:
             persistent.append(symbol)
-            logger.error("데이터 부족 — 연속 %d회·%.1f시간, 실패로 올림: %s", count, hours, symbol)
+            if public:
+                logger.error("데이터 부족 — 연속 %d회, 실패로 올림: %s", count, symbol)
+            else:
+                logger.error("데이터 부족 — 연속 %d회·%.1f시간, 실패로 올림: %s", count, hours, symbol)
+        elif public:
+            logger.warning("데이터 부족 — 연속 %d/%d회, 실패로 올리지 않음: %s",
+                           count, DATA_GAP_FAIL_AFTER, symbol)
         else:
             logger.warning("데이터 부족 — 연속 %d/%d회·%.1f/%d시간, 실패로 올리지 않음: %s",
                            count, DATA_GAP_FAIL_AFTER, hours, DATA_GAP_MAX_HOURS, symbol)
@@ -268,6 +322,7 @@ def job_stop_check(symbols: list[str] | None = None) -> None:
     gap_symbols: list[str] = []       # ATR 계산 불가(이력 부족) — 연속 횟수로 판단
     computed: list[str] = []          # ATR 계산 성공 — 연속 공백 초기화
     unsent = 0
+    trigger_tally = _new_trigger_tally()
     for symbol, df in ohlcv_map.items():
         if df.empty:
             continue
@@ -293,7 +348,7 @@ def job_stop_check(symbols: list[str] | None = None) -> None:
             trigger      = check_immediate_triggers(symbol, df, current_stop)
             if trigger.has_trigger:
                 if not _is_market_active_for_triggers(symbol):
-                    logger.debug("트리거 스킵 (장 마감): %s — %s", symbol, trigger.triggers)
+                    _log_trigger_skip_closed(symbol, trigger.triggers)
                 else:
                     close = float(df["Close"].iloc[-1])
                     if should_send_trigger_alert(symbol, trigger.triggers, close, current_stop):
@@ -303,11 +358,11 @@ def job_stop_check(symbols: list[str] | None = None) -> None:
                             mark_trigger_sent(symbol, trigger.triggers, close, current_stop)
                             _send_chart_quietly(symbol, df, current_stop,
                                                 fmt_chart_caption(symbol, "즉각 대응"))
-                            logger.warning("트리거 감지 알림: %s — %s", symbol, trigger.triggers)
+                            _log_trigger_sent(trigger_tally, symbol, trigger.triggers)
                         else:
                             unsent += 1
                     else:
-                        logger.info("트리거 중복 스킵: %s (%s)", symbol, last_trigger_skip_reason() or "동일 조건 발송됨")
+                        _log_trigger_duplicate(trigger_tally, symbol)
 
             # Stop 갱신 (등록된 포지션만)
             if rec is None:
@@ -332,6 +387,7 @@ def job_stop_check(symbols: list[str] | None = None) -> None:
 
     # 종목 하나의 일시적 데이터 공백(야후가 이력을 짧게 주는 날)이 실행 전체를 실패로 만들지 않게
     # 잠깐 유예한다. 예외·가격 모순은 위에서 이미 즉시 실패다(코드 버그·자료 오류 신호).
+    _log_trigger_tally(trigger_tally)
     persistent_gaps = _judge_data_gaps(gap_symbols, computed)
     failed.extend(persistent_gaps)
 
@@ -484,6 +540,7 @@ def job_trigger_check() -> None:
 
     failed: list[str] = []
     unsent = 0
+    trigger_tally = _new_trigger_tally()
     for symbol, df in ohlcv_map.items():
         if df.empty or len(df) < 22:
             continue
@@ -494,7 +551,7 @@ def job_trigger_check() -> None:
             if not trigger.has_trigger:
                 continue
             if not _is_market_active_for_triggers(symbol):
-                logger.debug("트리거 스킵 (장 마감): %s — %s", symbol, trigger.triggers)
+                _log_trigger_skip_closed(symbol, trigger.triggers)
                 continue
             close = float(df["Close"].iloc[-1])
             if should_send_trigger_alert(symbol, trigger.triggers, close, current_stop):
@@ -505,11 +562,12 @@ def job_trigger_check() -> None:
                 else:
                     unsent += 1
             else:
-                logger.info("트리거 중복 스킵: %s (%s)", symbol, last_trigger_skip_reason() or "동일 조건 발송됨")
+                _log_trigger_duplicate(trigger_tally, symbol)
         except Exception as exc:
             failed.append(symbol)
             logger.error("종목 처리 실패 — 다음 종목으로 계속: %s (%s)", symbol, type(exc).__name__)
 
+    _log_trigger_tally(trigger_tally)
     if failed:
         _note_problem(f"종목 처리 실패 {len(failed)}/{len(ohlcv_map)}")
     if unsent:
