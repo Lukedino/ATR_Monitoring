@@ -237,6 +237,23 @@ def install(
     return mask_map
 
 
+def public_log_mode(env: Mapping[str, str] | None = None) -> bool:
+    """GitHub Actions(공개 로그)이면 True.
+
+    가명은 실행마다 같아서, 같은 줄에 정확한 가격·변동률이 찍히면 공개 시세와 대조해
+    가명 뒤의 종목을 되찾을 수 있다(2026-12-13 보안 점검 M1). 이 모드에서는 종목별 줄에
+    가격·비율 숫자와 시장을 드러내는 문구를 싣지 않고, 수치는 실행 단위 집계로만 남긴다.
+    로컬 실행은 진단을 위해 기존 줄을 그대로 쓴다. 판정은 호출 시점의 환경으로 한다.
+    """
+    env = os.environ if env is None else env
+    return env.get("GITHUB_ACTIONS", "").lower() == "true"
+
+
+def format_tally(counts: Mapping[str, int]) -> str:
+    """실행 단위 집계 한 줄. 종목 정보 없이 상황 이름과 건수만 담는다."""
+    return ", ".join(f"{label} {count}건" for label, count in counts.items() if count)
+
+
 def _resolve_salt(env: Mapping[str, str]) -> str | None:
     for name in SALT_ENV_VARS:
         value = env.get(name)

@@ -65,6 +65,9 @@ def _cell_blank(value) -> bool:
     return value is None or bool(pd.isna(value))
 
 
+_TICKER_CHARS = re.compile(r"[A-Za-z0-9.\-=^]+")
+
+
 def _cell_text(value, *, identifier=False) -> str:
     if _cell_blank(value):
         return ""
@@ -73,7 +76,9 @@ def _cell_text(value, *, identifier=False) -> str:
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
         raise ValueError("portfolio_cell_invalid")
     text = value.strip()
-    if identifier and (any(char.isspace() for char in text) or '"' in text):
+    # 티커는 영숫자와 . - = ^ 만 받는다. 조회 URL 경로에 들어가므로 '/', '?', '#', '%' 같은
+    # 문자가 같은 호스트의 다른 경로를 부르게 두지 않는다(2026-W50 보안 점검 낮음).
+    if identifier and text and not _TICKER_CHARS.fullmatch(text):
         raise ValueError("portfolio_symbol_invalid")
     return text
 
@@ -352,6 +357,7 @@ def _validated_portfolio(value) -> dict[str, list[str]]:
             raise ValueError("portfolio_group_invalid")
         if any(not isinstance(symbol, str) or not symbol.strip()
                or symbol != symbol.strip() or any(ord(char) < 32 or ord(char) == 127 for char in symbol)
+               or not _TICKER_CHARS.fullmatch(symbol)
                for symbol in symbols):
             raise ValueError("portfolio_symbol_invalid")
         if any(is_ambiguous_numeric_symbol(symbol) for symbol in symbols):
@@ -628,8 +634,32 @@ def get_atr_multiple(symbol: str, atr_pct: float | None = None) -> float:
 # ─────────────────────────────────────────────────────────────
 # 위험 관리 / 포지션 사이징
 # ─────────────────────────────────────────────────────────────
-ACCOUNT_SIZE: float      = float(os.getenv("ACCOUNT_SIZE", 10_000_000))  # 원
-RISK_PER_TRADE: float    = float(os.getenv("RISK_PER_TRADE", 0.01))       # 1%
+RISK_PER_TRADE_MAX: float = 0.05   # 거래당 위험 상한(5%) — 이보다 큰 값은 오타로 본다
+
+
+def _risk_setting(name: str, default: float, *, env=None, upper: float | None = None) -> float:
+    """빈 값은 기본값. 유한한 양수(상한 이하)가 아니면 고정 코드로 경고하고 기본값을 쓴다.
+
+    GHA 는 Secret 이 없으면 빈 문자열을 넣는다 — 예전 float("") 는 import 단계에서 실행 전체를
+    죽였다. 두 값은 지금 계산 경로에서 쓰이지 않으므로 잘못된 값 하나로 손절 감시를 멈추지 않는다.
+    값 자체는 로그에 싣지 않는다(공개 저장소). (2026-W50 보안 점검 낮음 config.py:631)
+    """
+    raw = (os.environ if env is None else env).get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        value = float("nan")
+    if not math.isfinite(value) or value <= 0 or (upper is not None and value > upper):
+        import logging as _log
+        _log.getLogger(__name__).warning("risk_setting_invalid: %s — 기본값 사용", name)
+        return default
+    return value
+
+
+ACCOUNT_SIZE: float      = _risk_setting("ACCOUNT_SIZE", 10_000_000.0)                          # 원
+RISK_PER_TRADE: float    = _risk_setting("RISK_PER_TRADE", 0.01, upper=RISK_PER_TRADE_MAX)      # 1%
 STOP_LOSS_ATR_MULT: float = 2.0    # 레거시 호환 유지 (get_atr_multiple() 사용 권장)
 
 # ─────────────────────────────────────────────────────────────

@@ -28,6 +28,7 @@ from config import (
     ATR_ALERT_MULTIPLIER,
     get_atr_multiple,
 )
+from log_masking import public_log_mode
 from market_dates import daily_bar_date, market_date
 from price_validation import validate_price_frame
 
@@ -393,7 +394,10 @@ def check_immediate_triggers(
 
     # prev["Close"] 유효성 검증: 0이면 daily_chg 계산 불가 → 데이터 오류
     if prev["Close"] <= 0:
-        logger.warning("%s: prev Close=%.4f 비정상값 → 트리거 체크 건너뜀", symbol, prev["Close"])
+        if public_log_mode():
+            logger.warning("%s: 전일 종가 비정상값 → 트리거 체크 건너뜀", symbol)
+        else:
+            logger.warning("%s: prev Close=%.4f 비정상값 → 트리거 체크 건너뜀", symbol, prev["Close"])
         return TriggerResult(symbol=symbol, triggers=triggers)
 
     # 트리거 1: 당일 급등 +5%
@@ -403,10 +407,14 @@ def check_immediate_triggers(
     # 실제 거래는 ±30% 이내이므로 이를 벗어나면 오발령 차단
     _is_kr_sym = symbol.upper().endswith((".KS", ".KQ"))
     if _is_kr_sym and abs(daily_chg) > 32.0:
-        logger.warning(
-            "%s: daily_chg=%.1f%% — KR 가격제한폭(±30%%) 초과, 데이터 오류로 판단하여 트리거 건너뜀",
-            symbol, daily_chg,
-        )
+        # 공개 로그에는 변동률과 시장 이름을 싣지 않는다(2026-12-13 보안 점검 M1).
+        if public_log_mode():
+            logger.warning("%s: 일간 변동 한도 초과 — 데이터 오류로 판단하여 트리거 건너뜀", symbol)
+        else:
+            logger.warning(
+                "%s: daily_chg=%.1f%% — KR 가격제한폭(±30%%) 초과, 데이터 오류로 판단하여 트리거 건너뜀",
+                symbol, daily_chg,
+            )
         return TriggerResult(symbol=symbol, triggers=triggers)
 
     if daily_chg >= 5.0:

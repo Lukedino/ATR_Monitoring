@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 
@@ -19,13 +20,30 @@ import yfinance as yf
 
 import requests
 
+from collections import Counter
+
 from config import LOOKBACK_DAYS
+from log_masking import format_tally, public_log_mode
 from market_dates import daily_bar_date, market_date, utc_now
 from price_diagnostics import (
     observe_price_stage, price_diagnostic_batch, price_diagnostic_item,
 )
 
 logger = logging.getLogger(__name__)
+
+# 공개(GHA) 로그에서는 종목별 시세 보완 줄에 가격·비율을 싣지 않는다. 대신 이 실행에서
+# 일어난 보완·보류 건수를 fetch_portfolio 가 끝날 때 한 줄로 남긴다(2026-12-13 보안 점검 M1).
+_quote_tally: Counter = Counter()
+
+_KR_CODE6 = re.compile(r"[0-9A-Z]{6}")
+
+
+def _public_symbol_event(label: str) -> bool:
+    """공개 로그 모드면 집계에 더하고 True. 호출부는 True 일 때 숫자 없는 줄을 쓴다."""
+    if not public_log_mode():
+        return False
+    _quote_tally[label] += 1
+    return True
 
 
 _CRYPTO_SEARCH_LIMIT = 15
@@ -150,6 +168,9 @@ def _fetch_naver_kr_price(code6: str) -> float | None:
     -------
     현재가 (float) 또는 None (조회 실패 / 장 마감 후 무거래 상태)
     """
+    # 경로에 그대로 들어가므로 6자리 영숫자 코드만 받는다(2026-W50 보안 점검 낮음).
+    if not isinstance(code6, str) or not _KR_CODE6.fullmatch(code6):
+        return None
     try:
         url = f"https://m.stock.naver.com/api/stock/{code6}/basic"
         headers = {
@@ -283,10 +304,13 @@ def _sync_latest_quote(
         # KR 종목: 31% 초과 차이 → 분할/권리락 의심, 동기화 건너뜀
         _is_kr = symbol.upper().endswith((".KS", ".KQ"))
         if _is_kr and diff_ratio > 0.31:
-            logger.warning(
-                "시세 보완 건너뜀: %s → 변동 %.1f%% (KR 한도 31%% 초과, 분할/권리락 의심)",
-                symbol, diff_ratio * 100,
-            )
+            if _public_symbol_event("변동 한도 초과 건너뜀"):
+                logger.warning("시세 보완 건너뜀: %s → 변동 한도 초과 (분할/권리락 의심)", symbol)
+            else:
+                logger.warning(
+                    "시세 보완 건너뜀: %s → 변동 %.1f%% (KR 한도 31%% 초과, 분할/권리락 의심)",
+                    symbol, diff_ratio * 100,
+                )
             return df
 
         if last_date == today:
@@ -295,10 +319,13 @@ def _sync_latest_quote(
             result.loc[result.index[-1], "Close"] = last_price
             result.loc[result.index[-1], "High"] = max(day_high, float(df["High"].iloc[-1]))
             result.loc[result.index[-1], "Low"] = min(day_low, float(df["Low"].iloc[-1]))
-            logger.info(
-                "시각 확인된 시세 보완: %s Close %.4f → %.4f (시장 당일 행 업데이트)",
-                symbol, last_close, last_price,
-            )
+            if _public_symbol_event("당일 행 업데이트"):
+                logger.info("시각 확인된 시세 보완: %s (시장 당일 행 업데이트)", symbol)
+            else:
+                logger.info(
+                    "시각 확인된 시세 보완: %s Close %.4f → %.4f (시장 당일 행 업데이트)",
+                    symbol, last_close, last_price,
+                )
         else:
             # last_date < today만 남는다. 기존 행 뒤에 과거/중복 날짜를 붙이지 않는다.
             if _is_kr:
@@ -307,10 +334,13 @@ def _sync_latest_quote(
                 if _naver is not None:
                     _nv_diff = abs(_naver - last_price) / last_price
                     if _nv_diff > 0.05:
-                        logger.warning(
-                            "시세 보완 보류: %s → Yahoo/Naver %.1f%% 괴리 (시간 없는 가격 대체 금지)",
-                            symbol, _nv_diff * 100,
-                        )
+                        if _public_symbol_event("교차 검증 괴리 보류"):
+                            logger.warning("시세 보완 보류: %s → 교차 검증 괴리 (시간 없는 가격 대체 금지)", symbol)
+                        else:
+                            logger.warning(
+                                "시세 보완 보류: %s → Yahoo/Naver %.1f%% 괴리 (시간 없는 가격 대체 금지)",
+                                symbol, _nv_diff * 100,
+                            )
                         return df
 
             volume = _positive_quote_number(metadata.get("regularMarketVolume"))
@@ -327,10 +357,13 @@ def _sync_latest_quote(
             today_row.index.name = "Date"
             result = pd.concat([df, today_row])
             result.attrs = dict(df.attrs)
-            logger.info(
-                "시각 확인된 시세 보완: %s → 시장 당일 Close %.4f 부분 봉 추가",
-                symbol, last_price,
-            )
+            if _public_symbol_event("부분 봉 추가"):
+                logger.info("시각 확인된 시세 보완: %s → 시장 당일 부분 봉 추가", symbol)
+            else:
+                logger.info(
+                    "시각 확인된 시세 보완: %s → 시장 당일 Close %.4f 부분 봉 추가",
+                    symbol, last_price,
+                )
         return result
     except Exception as exc:
         logger.warning("시각 확인된 시세 보완 실패 (%s): %s", symbol, type(exc).__name__)
@@ -390,10 +423,13 @@ def fetch_ohlcv(
             # 교정 후 종목도 각 시장에 맞는 auto_adjust 적용 (.KQ는 False, .KS는 True)
             alt_df = alt_ticker.history(start=start, end=end, auto_adjust=not alt_is_kq)
             if not alt_df.empty:
-                logger.warning(
-                    "KR suffix 자동 교정: %s → %s 로 데이터 수신 (포트폴리오 구분 컬럼 확인 필요)",
-                    symbol, alt_symbol,
-                )
+                if _public_symbol_event("심볼 자동 교정"):
+                    logger.warning("심볼 자동 교정: %s (포트폴리오 구분 컬럼 확인 필요)", symbol)
+                else:
+                    logger.warning(
+                        "KR suffix 자동 교정: %s → %s 로 데이터 수신 (포트폴리오 구분 컬럼 확인 필요)",
+                        symbol, alt_symbol,
+                    )
                 ticker  = alt_ticker
                 df      = alt_df
                 _is_kq  = alt_is_kq
@@ -408,10 +444,13 @@ def fetch_ohlcv(
                 alt_ticker = yf.Ticker(resolved)
                 alt_df = alt_ticker.history(start=start, end=end, auto_adjust=True)
                 if not alt_df.empty:
-                    logger.warning(
-                        "크립토 심볼 자동 교정: %s → %s (야후 숫자 ID 부여 코인)",
-                        symbol, resolved,
-                    )
+                    if _public_symbol_event("심볼 자동 교정"):
+                        logger.warning("심볼 자동 교정: %s", symbol)
+                    else:
+                        logger.warning(
+                            "크립토 심볼 자동 교정: %s → %s (야후 숫자 ID 부여 코인)",
+                            symbol, resolved,
+                        )
                     ticker = alt_ticker
                     df     = alt_df
 
@@ -484,11 +523,14 @@ def fetch_ohlcv(
                         _df_raw = _df_raw.dropna(subset=["Close"])
                         _df_raw = _df_raw[_df_raw["Close"] > 0]
                         if not _df_raw.empty:
-                            logger.warning(
-                                "%s: auto_adjust=True 왜곡 감지 (±%.1f%%) → "
-                                "auto_adjust=False 원시 데이터로 대체",
-                                symbol, abs(_fp - _lc) / _lc * 100,
-                            )
+                            if _public_symbol_event("보정 시세 왜곡 대체"):
+                                logger.warning("%s: 보정 시세 왜곡 감지 → 원시 데이터로 대체", symbol)
+                            else:
+                                logger.warning(
+                                    "%s: auto_adjust=True 왜곡 감지 (±%.1f%%) → "
+                                    "auto_adjust=False 원시 데이터로 대체",
+                                    symbol, abs(_fp - _lc) / _lc * 100,
+                                )
                             df = _df_raw
                             observe_price_stage("raw_fallback", df)
             except Exception as _exc:
@@ -526,6 +568,7 @@ def fetch_portfolio(
     {symbol: DataFrame}  — 실패한 심볼은 딕셔너리에서 제외
     """
     result: dict[str, pd.DataFrame] = {}
+    _quote_tally.clear()
     with price_diagnostic_batch():
         for symbol in symbols:
             with price_diagnostic_item():
@@ -535,6 +578,9 @@ def fetch_portfolio(
             else:
                 logger.warning("건너뜀: %s", symbol)
     logger.info("데이터 수집 완료: %d / %d 종목", len(result), len(symbols))
+    if _quote_tally:
+        logger.info("시세 보완 집계: %s", format_tally(_quote_tally))
+        _quote_tally.clear()
     return result
 
 
@@ -576,7 +622,8 @@ def enrich_kr_stock_names(symbols: list[str]) -> None:
             name = info.get("longName") or info.get("shortName")
             if name:
                 KR_STOCK_NAMES[symbol] = name
-                logger.info("종목명 조회: %s → %s", symbol, name)
+                # 새로 받은 종목명은 마스크 맵에 없다 — 공개 로그에 평문으로 찍히지 않게 이름은 싣지 않는다.
+                logger.info("종목명 조회: %s", symbol)
         except Exception as exc:
             logger.debug("종목명 조회 실패 (%s): %s", symbol, type(exc).__name__)
 

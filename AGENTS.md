@@ -88,12 +88,13 @@ python monitor.py --list-pos         # 그 밖의 CLI 옵션은 monitor.py 상�
 - 로깅을 거치지 않는 출력: 잡히지 않은 예외의 traceback(stderr)은 1겹을 타지 않는다. 4자 미만 티커는 2겹에도 없으므로 `KeyError` 류 메시지에 실려 나갈 수 있는지.
 - 필터는 `record.getMessage()` 만 치환한다. 누군가 `logger.exception`·`exc_info=True` 를 추가하면 traceback 본문은 마스킹되지 않는다(현재 사용처 0건).
 - 필터는 설치 시점의 **루트 핸들러**에만 붙는다. 이후 추가된 핸들러, `propagate=False` 로거, `config.py` import 중(설치 이전)의 로그.
-- 마스크 맵에 없는 파생 문자열: 실행 중 새로 조회한 종목명(`data_collector.py:478` `enrich_kr_stock_names`, 현재 호출처 0건), 계좌명, 심볼 교정으로 생긴 새 변종.
+- 마스크 맵에 없는 파생 문자열: 실행 중 새로 조회한 종목명(`enrich_kr_stock_names` 는 2026-12-13 부터 이름을 로그에 싣지 않는다, 현재 호출처 0건), 계좌명, 심볼 교정으로 생긴 새 변종.
 - 예외 메시지에 URL 이 실리는 경로: `telegram_bot.py:133-138,174,192` 는 `requests` 예외를 그대로 찍는데 URL 에 봇 토큰이 들어 있다. GHA 의 Secret 자동 마스킹에만 의존하고 있는지.
+- GHA 종목별 줄의 가격·비율 숫자: 가명이 고정이라 숫자와 함께 찍히면 재식별된다. `log_masking.public_log_mode()` 분기와 `tests/test_public_log_numbers.py` 를 우회하는 새 로그 줄이 없는지(2026-12-13).
 - `analysis/validate_atr_multiples.py:31` 의 하드코딩 심볼 목록과 `DEVLOG.md` 가 공개에 적합한지는 소유자 판단 사항이다(리뷰에 심볼을 옮겨 적지 말 것).
 
 **B. 워크플로** — `.github/workflows/atr_monitor.yml`
-- `permissions` 최소화 유지 여부, 액션이 태그(`@v4`·`@v5`) 고정이고 SHA 고정이 아닌 점, `${{ inputs.job }}` 을 `run:` 셸에 직접 보간하는 점(choice 타입이지만 API dispatch 경로 포함해 검토).
+- `permissions` 최소화 유지 여부, 액션 SHA 고정(2026-W50 S3, 갱신은 Dependabot 월 1회) 유지 여부, `${{ inputs.job }}` 을 `run:` 셸에 직접 보간하는 점(choice 타입이지만 API dispatch 경로 포함해 검토).
 - 낡은 주석: 45행 "push 하기 위한 쓰기 권한", 104행의 본문 없는 6단계 제목, `monitor.py:16-29,430-433` docstring 의 옛 스케줄 서술.
 
 **C. 시간대·DST** — `market_hours.py`, `stop_manager.py`, `dispatcher_schedules.py`

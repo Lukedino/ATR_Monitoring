@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from log_masking import public_log_mode
 from market_dates import market_date, utc_now
 from state_validation import (
     StateValidationError, read_state, state_locked, validate_number,
@@ -156,7 +157,10 @@ def add_position(
     )
     records[symbol] = rec
     save_all(records)
-    logger.info("포지션 등록: %s  진입가=%s  Stop=%s", symbol, entry_price, initial_stop)
+    if public_log_mode():
+        logger.info("포지션 등록: %s", symbol)
+    else:
+        logger.info("포지션 등록: %s  진입가=%s  Stop=%s", symbol, entry_price, initial_stop)
     return rec
 
 
@@ -263,7 +267,10 @@ def update_stop(
             rec.highest_high = round(new_hh, 4)
         records[symbol] = rec
         save_all(records)
-        logger.debug("Stop 상향(표시 동일 — 알림 없음): %s  %s → %s", symbol, prev_stop, rounded_stop)
+        if public_log_mode():
+            logger.debug("Stop 상향(표시 동일 — 알림 없음): %s", symbol)
+        else:
+            logger.debug("Stop 상향(표시 동일 — 알림 없음): %s  %s → %s", symbol, prev_stop, rounded_stop)
         return UpdateResult(
             symbol=symbol, updated=False,
             prev_stop=prev_stop, new_stop=rounded_stop,
@@ -283,18 +290,25 @@ def update_stop(
             rec.highest_high = round(new_hh, 4)
         records[symbol] = rec
         save_all(records)
-        logger.info(
-            "Stop 상향: %s  %s → %s (+%s%%)",
-            symbol, prev_stop, rec.current_stop,
-            round((rec.current_stop - prev_stop) / prev_stop * 100, 2),
-        )
+        # 공개 로그에는 손절선 값·상향 폭을 싣지 않는다(2026-12-13 보안 점검 M1).
+        if public_log_mode():
+            logger.info("Stop 상향: %s", symbol)
+        else:
+            logger.info(
+                "Stop 상향: %s  %s → %s (+%s%%)",
+                symbol, prev_stop, rec.current_stop,
+                round((rec.current_stop - prev_stop) / prev_stop * 100, 2),
+            )
         return UpdateResult(
             symbol=symbol, updated=True,
             prev_stop=prev_stop, new_stop=rec.current_stop,
             current_close=current_close, action="UPDATED",
         )
     else:
-        logger.debug("Stop 유지: %s  현재=%s  신규=%s (하향 거부)", symbol, prev_stop, new_stop)
+        if public_log_mode():
+            logger.debug("Stop 유지: %s (하향 거부)", symbol)
+        else:
+            logger.debug("Stop 유지: %s  현재=%s  신규=%s (하향 거부)", symbol, prev_stop, new_stop)
         return UpdateResult(
             symbol=symbol, updated=False,
             prev_stop=prev_stop, new_stop=new_stop,
@@ -332,7 +346,10 @@ def trigger_breakeven(symbol: str, entry_price: float | None = None) -> bool:
     rec.last_updated = _now()
     records[symbol]  = rec
     save_all(records)
-    logger.info("Breakeven 전환: %s  Stop → 진입가 %s", symbol, breakeven_price)
+    if public_log_mode():
+        logger.info("Breakeven 전환: %s", symbol)
+    else:
+        logger.info("Breakeven 전환: %s  Stop → 진입가 %s", symbol, breakeven_price)
     return True
 
 
@@ -631,7 +648,10 @@ def mark_trigger_sent(
     if downside_close is not None:
         log[symbol]["downside_close"] = downside_close
     _save_alert_log(log)
-    logger.debug("트리거 알림 기록: %s  %s", symbol, triggers)
+    if public_log_mode():
+        logger.debug("트리거 알림 기록: %s", symbol)
+    else:
+        logger.debug("트리거 알림 기록: %s  %s", symbol, triggers)
 
 
 # ─────────────────────────────────────────────────────────────
