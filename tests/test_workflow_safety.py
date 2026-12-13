@@ -106,3 +106,21 @@ def test_ci_is_secret_free_and_runs_guarded_tests_for_supported_python_versions(
     assert "cancel-in-progress: true" in source
     assert re.search(r"^  contents: read$", source, re.M)
     assert "persist-credentials: false" in source
+
+
+def test_every_action_is_pinned_to_a_full_commit_sha_with_version_comment():
+    """태그가 다시 지정돼도 다른 코드가 Secret 을 받는 러너에서 돌지 않게 한다(2026-W50 S3)."""
+    uses = []
+    for path in (WORKFLOW, CI_WORKFLOW):
+        uses += re.findall(r"^\s*(?:-\s*)?uses:\s*(.+)$", path.read_text(encoding="utf-8"), re.MULTILINE)
+    assert uses
+    for value in uses:
+        assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40} # v\d+(?:\.\d+)*", value.strip()), value
+
+
+def test_dependabot_updates_actions_monthly_without_major_bumps():
+    source = (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+    assert 'package-ecosystem: "github-actions"' in source
+    assert 'interval: "monthly"' in source
+    assert "open-pull-requests-limit: 1" in source
+    assert "version-update:semver-major" in source
