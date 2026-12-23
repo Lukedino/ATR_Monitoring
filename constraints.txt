@@ -1,7 +1,7 @@
 # Python 3.11/3.12, Windows/Linux x86_64. Product pins stay in requirements.txt.
 # Reviewed transitive versions; constraints limit versions without adding packages.
 beautifulsoup4==4.15.0
-certifi==2026.7.22
+certifi==2026.10.18
 cffi==2.1.1
 charset-normalizer==3.5.1
 colorama==0.4.6; sys_platform == "win32"
@@ -26,7 +26,7 @@ matplotlib==3.11.1
 multitasking==0.0.13
 numpy==2.4.6
 openpyxl==3.1.5
-opentelemetry-api==1.44.0
+opentelemetry-api==1.45.2
 packaging==26.3
 pandas==3.0.5
 peewee==4.5.1
@@ -36,7 +36,7 @@ pluggy==1.6.0
 proto-plus==1.28.4
 protobuf==7.36.2
 pyasn1-modules==0.4.2
-pyasn1==0.6.4
+pyasn1==0.6.5
 pycparser==3.0
 pygments==2.21.0
 pyparsing==3.3.3
